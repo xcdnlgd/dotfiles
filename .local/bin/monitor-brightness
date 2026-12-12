@@ -1,0 +1,80 @@
+#!/bin/bash
+# Restore external-monitor brightness (DDC/CI) after DPMS off/on and after
+# login.  KWin keeps the wanted value in org.kde.ScreenBrightness but does not
+# re-apply it when the monitor wakes up and resets itself to maximum.
+set -u
+
+TAG=monitor-brightness
+SVC=org.kde.ScreenBrightness
+OBJ=/org/kde/ScreenBrightness/display0
+IFACE=org.kde.ScreenBrightness.Display
+
+log() { logger -t "$TAG" -- "$*"; }
+
+brightness_percent() {
+    local cur max
+    cur=$(busctl --user get-property "$SVC" "$OBJ" "$IFACE" Brightness 2>/dev/null) || return 1
+    max=$(busctl --user get-property "$SVC" "$OBJ" "$IFACE" MaxBrightness 2>/dev/null) || return 1
+    cur=${cur##* }
+    max=${max##* }
+    [ -n "$cur" ] && [ -n "$max" ] && [ "$max" -gt 0 ] || return 1
+    echo $(((cur * 100 + max / 2) / max))
+}
+
+find_dpms() {
+    local d
+    for d in /sys/class/drm/card*-*/; do
+        [ -e "${d}dpms" ] || continue
+        [ "$(cat "${d}status" 2>/dev/null)" = connected ] || continue
+        echo "${d}dpms"
+        return 0
+    done
+    return 1
+}
+
+apply() {
+    local v=$1 i
+    for i in 1 2 3 4 5; do
+        if ddcutil setvcp 10 "$v" >/dev/null 2>&1; then
+            log "brightness set to ${v}%"
+            return 0
+        fi
+        sleep 2
+    done
+    log "failed to set brightness to ${v}%"
+    return 1
+}
+
+restore() {
+    local v
+    v=$(brightness_percent) || { log "cannot read KDE brightness"; return 1; }
+    apply "$v"
+}
+
+restore_after() {
+    local delay
+    for delay in "$@"; do
+        sleep "$delay"
+        restore
+    done
+}
+
+while ! DPMS=$(find_dpms); do
+    sleep 5
+done
+
+# Repeat the restore for a while after login: the monitor may still be
+# settling and reset itself after the first (or second) DDC write.
+restore_after 6 14 20 30 40
+
+last=$(cat "$DPMS" 2>/dev/null)
+while sleep 1; do
+    cur=$(cat "$DPMS" 2>/dev/null) || continue
+    if [ "$last" != On ] && [ "$cur" = On ]; then
+        # same settling problem after a DPMS wake-up
+        restore_after 2 8 10 10
+        last=$(cat "$DPMS" 2>/dev/null)
+        continue
+    fi
+    last=$cur
+done

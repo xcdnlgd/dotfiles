@@ -1,0 +1,15 @@
+[Unit]
+Description=Restore external monitor brightness after DPMS off/on
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/monitor-brightness
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical-session.target
