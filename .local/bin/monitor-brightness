@@ -1,24 +1,83 @@
 #!/bin/bash
 # Restore external-monitor brightness (DDC/CI) after DPMS off/on and after
 # login.  KWin keeps the wanted value in org.kde.ScreenBrightness but does not
-# re-apply it when the monitor wakes up and resets itself to maximum.
+# re-apply it when the monitor wakes up and resets itself.
 set -u
 
 TAG=monitor-brightness
 SVC=org.kde.ScreenBrightness
-OBJ=/org/kde/ScreenBrightness/display0
+ROOT=/org/kde/ScreenBrightness
 IFACE=org.kde.ScreenBrightness.Display
+STATE=${XDG_RUNTIME_DIR:-/tmp}/monitor-brightness.$(id -u)
 
 log() { logger -t "$TAG" -- "$*"; }
 
+# The display object is re-created with a new name (display0, display1, ...)
+# every time the monitor reconnects, so resolve it on each use.
+display_obj() {
+    local names name internal
+    names=$(busctl --user get-property "$SVC" "$ROOT" "$SVC" DisplaysDBusNames 2>/dev/null) || return 1
+    names=$(printf '%s\n' "$names" | grep -o '"[^"]*"' | tr -d '"')
+    [ -n "$names" ] || return 1
+    for name in $names; do
+        internal=$(busctl --user get-property "$SVC" "$ROOT/$name" "$IFACE" IsInternal 2>/dev/null)
+        case "$internal" in
+            *true*) continue ;;
+        esac
+        printf '%s\n' "$ROOT/$name"
+        return 0
+    done
+    printf '%s\n' "$ROOT/$(printf '%s\n' "$names" | head -n1)"
+}
+
+config_brightness() {
+    [ -n "${CONNECTOR:-}" ] || return 1
+    python3 - "$HOME/.config/kwinoutputconfig.json" "$CONNECTOR" <<'PY'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+conn = sys.argv[2]
+for section in data:
+    if section.get("name") != "outputs":
+        continue
+    for out in section.get("data", []):
+        if out.get("connectorName") != conn:
+            continue
+        b = out.get("brightness")
+        if isinstance(b, (int, float)):
+            print(max(0, min(100, round(b * 100))))
+            sys.exit(0)
+sys.exit(1)
+PY
+}
+
 brightness_percent() {
-    local cur max
-    cur=$(busctl --user get-property "$SVC" "$OBJ" "$IFACE" Brightness 2>/dev/null) || return 1
-    max=$(busctl --user get-property "$SVC" "$OBJ" "$IFACE" MaxBrightness 2>/dev/null) || return 1
-    cur=${cur##* }
-    max=${max##* }
-    [ -n "$cur" ] && [ -n "$max" ] && [ "$max" -gt 0 ] || return 1
-    echo $(((cur * 100 + max / 2) / max))
+    local obj cur max v
+    if obj=$(display_obj); then
+        cur=$(busctl --user get-property "$SVC" "$obj" "$IFACE" Brightness 2>/dev/null) || cur=
+        max=$(busctl --user get-property "$SVC" "$obj" "$IFACE" MaxBrightness 2>/dev/null) || max=
+        if [ -n "$cur" ] && [ -n "$max" ]; then
+            cur=${cur##* }
+            max=${max##* }
+            if [ "$max" -gt 0 ] 2>/dev/null; then
+                v=$(((cur * 100 + max / 2) / max))
+                printf '%s\n' "$v" >"$STATE" 2>/dev/null || true
+                printf '%s\n' "$v"
+                return 0
+            fi
+        fi
+    fi
+    if v=$(config_brightness); then
+        printf '%s\n' "$v"
+        return 0
+    fi
+    if [ -r "$STATE" ]; then
+        cat "$STATE"
+        return 0
+    fi
+    return 1
 }
 
 find_dpms() {
@@ -26,7 +85,7 @@ find_dpms() {
     for d in /sys/class/drm/card*-*/; do
         [ -e "${d}dpms" ] || continue
         [ "$(cat "${d}status" 2>/dev/null)" = connected ] || continue
-        echo "${d}dpms"
+        printf '%s\n' "${d}dpms"
         return 0
     done
     return 1
@@ -47,7 +106,7 @@ apply() {
 
 restore() {
     local v
-    v=$(brightness_percent) || { log "cannot read KDE brightness"; return 1; }
+    v=$(brightness_percent) || { log "cannot determine target brightness"; return 1; }
     apply "$v"
 }
 
@@ -62,6 +121,9 @@ restore_after() {
 while ! DPMS=$(find_dpms); do
     sleep 5
 done
+CONNECTOR=${DPMS%/dpms}
+CONNECTOR=${CONNECTOR##*/}
+CONNECTOR=${CONNECTOR#card*-}
 
 # Repeat the restore for a while after login: the monitor may still be
 # settling and reset itself after the first (or second) DDC write.
